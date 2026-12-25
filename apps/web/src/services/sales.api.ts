@@ -10,8 +10,11 @@ export interface GetSalesFilter {
   limit?: number;
 }
 
+/** Without a bound, a dead connection holds the register until the OS gives up. */
+const CREATE_SALE_TIMEOUT_MS = 10_000;
+
 export const createSale = async (payload: CreateSaleDTO): Promise<Sale> => {
-  const { data } = await api.post('/sales', payload);
+  const { data } = await api.post('/sales', payload, { timeout: CREATE_SALE_TIMEOUT_MS });
   return data;
 };
 

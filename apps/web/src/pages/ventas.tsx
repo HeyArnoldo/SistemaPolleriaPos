@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
-import { Loader2, ShoppingCart } from 'lucide-react';
+import { Loader2, Printer, ShoppingCart } from 'lucide-react';
 import { Textarea } from '@/components/ui/textarea';
 import { useCart } from '@/hooks/use-cart';
 import { useGetProducts, useGetCategories } from '@/hooks/use-products';
@@ -24,6 +24,7 @@ import { getErrorMessage } from '@/lib/errors';
 import { syncTicketCounterFromSale } from '@/lib/ventas';
 import { getSales } from '@/services/sales.api';
 import { enqueueSale } from '@/lib/queue-manager';
+import { buildLocalSale, isNetworkFailure, isSameSale } from '@/lib/offline-sale';
 import { buildTicketHtml } from '@/lib/ticket';
 import { getPrintSettings } from '@/lib/print-settings';
 import { printTicket } from '@/lib/printing';
@@ -33,9 +34,20 @@ import type { Customer, Reward } from '@app/carbopuntos-contracts';
 
 /** Upper bound for the pre-sale correlativo sync; keeps the register responsive. */
 const TICKET_SYNC_TIMEOUT_MS = 4000;
+/** How many recent sales to inspect when the server says a number is taken. */
+const DUPLICATE_LOOKUP_LIMIT = 50;
 
 export default function VentasPage() {
-  const { items, addItem, removeItem, updateQuantity, clearCart, getSaleNumber, total } = useCart();
+  const {
+    items,
+    addItem,
+    removeItem,
+    updateQuantity,
+    clearCart,
+    getSaleNumber,
+    renewSaleNumber,
+    total,
+  } = useCart();
   const { data: products = [], isLoading: loadingProducts } = useGetProducts();
   const { data: categories = [] } = useGetCategories();
   const { data: paymentMethods = [] } = useGetPaymentMethods();
@@ -56,6 +68,7 @@ export default function VentasPage() {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewHtml, setPreviewHtml] = useState('');
   const [previewSale, setPreviewSale] = useState<Sale | null>(null);
+  const [lastSale, setLastSale] = useState<Sale | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<number | null>(null);
 
   // CarboPuntos state
@@ -118,7 +131,23 @@ export default function VentasPage() {
     setPendingRewards([]);
   };
 
+  // Never lets a print failure pass unnoticed: the cashier must know the customer
+  // has no ticket, and can print it again with "Reimprimir ticket".
+  const sendToPrinter = async (html: string) => {
+    try {
+      const result = await printTicket(html, getPrintSettings());
+      const reason = result.nativeError ?? (result.success ? undefined : result.error);
+      if (reason) {
+        toast.error(`La impresora no respondió (${reason}). Revísala y reimprime el ticket.`);
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Error desconocido';
+      toast.error(`Error al imprimir: ${message}`);
+    }
+  };
+
   const handlePrintSale = (sale: Sale) => {
+    setLastSale(sale);
     const settings = getPrintSettings();
     const html = buildTicketHtml(sale, settings);
 
@@ -127,30 +156,24 @@ export default function VentasPage() {
       setPreviewSale(sale);
       setPreviewOpen(true);
     } else {
-      void printTicket(html, settings).catch((err: unknown) => {
-        const message = err instanceof Error ? err.message : 'Error desconocido';
-        toast.error(`Error al imprimir: ${message}`);
-      });
+      void sendToPrinter(html);
     }
+  };
+
+  const printOnce = (sale: Sale) => {
+    // Re-entry guard: a double-tap on a print button must not print the same
+    // ticket twice.
+    if (printInFlightRef.current) return;
+    printInFlightRef.current = true;
+    void sendToPrinter(buildTicketHtml(sale, getPrintSettings())).finally(() => {
+      printInFlightRef.current = false;
+    });
   };
 
   const handleConfirmPrint = () => {
     if (!previewSale) return;
-    // Re-entry guard: a double-tap on "Imprimir" must not print the same ticket
-    // twice before the dialog finishes closing.
-    if (printInFlightRef.current) return;
-    printInFlightRef.current = true;
     setPreviewOpen(false);
-    const settings = getPrintSettings();
-    const html = buildTicketHtml(previewSale, settings);
-    void printTicket(html, settings)
-      .catch((err: unknown) => {
-        const message = err instanceof Error ? err.message : 'Error desconocido';
-        toast.error(`Error al imprimir: ${message}`);
-      })
-      .finally(() => {
-        printInFlightRef.current = false;
-      });
+    printOnce(previewSale);
   };
 
   // Aligns the local correlativo with the server's last sale before generating a
@@ -173,6 +196,67 @@ export default function VentasPage() {
     } catch {
       // best-effort — a failed/timed-out sync just falls back to the local counter
     }
+  };
+
+  const resetSaleForm = () => {
+    clearCart();
+    resetPayment();
+    setNotesInput('');
+    resetCarbopuntos();
+  };
+
+  // The server never confirmed this sale: keep it in the local queue and hand the
+  // customer a ticket anyway. Re-sending is safe because the sale number is the
+  // idempotency key.
+  const queueSaleAndPrint = async (payload: CreateSaleDTO) => {
+    try {
+      await enqueueSale(payload.saleNumber ?? '', payload);
+    } catch {
+      toast.error('No se pudo guardar la venta en este equipo. Intenta de nuevo.');
+      return;
+    }
+    toast.success('Venta guardada sin conexión — se enviará al reconectarse');
+    // A redemption still needs the hub to debit the points, so its ticket is not
+    // issued until the server confirms it.
+    if (!payload.redemptions?.length) {
+      handlePrintSale(
+        buildLocalSale({
+          payload,
+          items,
+          paymentMethods,
+          customerName: linkedCustomer?.fullName,
+          pointsToEarn,
+        }),
+      );
+    }
+    resetSaleForm();
+  };
+
+  // 409: the number already exists. Usually it is this same sale, stored by an
+  // earlier attempt whose response was lost, so its ticket was never printed.
+  const recoverDuplicateSale = async (payload: CreateSaleDTO) => {
+    let existing: Sale | undefined;
+    try {
+      const recent = await getSales(
+        { page: 1, limit: DUPLICATE_LOOKUP_LIMIT },
+        { timeoutMs: TICKET_SYNC_TIMEOUT_MS },
+      );
+      existing = recent.find((sale) => sale.saleNumber === payload.saleNumber);
+    } catch {
+      toast.error('No se pudo comprobar la venta. Intenta de nuevo.');
+      return;
+    }
+
+    if (existing && isSameSale(existing, payload)) {
+      toast.info('Esta venta ya estaba registrada — se imprime su ticket.');
+      handlePrintSale(existing);
+      resetSaleForm();
+      return;
+    }
+
+    // Another sale owns the number: keep the cart and let the retry use a new one.
+    renewSaleNumber();
+    toast.error('El número de venta ya estaba en uso. Registra la venta de nuevo.');
   };
 
   const doRegisterSale = async () => {
@@ -218,19 +302,15 @@ export default function VentasPage() {
       ...(linkedCustomer ? { customerDni: linkedCustomer.dni } : {}),
       ...(redemptions ? { redemptions } : {}),
     };
+    // Queued sales are dated when they were made, not when they reach the server.
+    const queuedPayload: CreateSaleDTO = { ...salePayload, createdAt: new Date().toISOString() };
 
     if (!isOnline) {
-      void enqueueSale(salePayload.saleNumber ?? '', salePayload)
-        .then(() => {
-          toast.success('Venta guardada sin conexión — se enviará al reconectarse');
-          clearCart();
-          resetPayment();
-          setNotesInput('');
-          resetCarbopuntos();
-        })
-        .finally(() => {
-          submitInFlightRef.current = false;
-        });
+      try {
+        await queueSaleAndPrint(queuedPayload);
+      } finally {
+        submitInFlightRef.current = false;
+      }
       return;
     }
 
@@ -254,31 +334,24 @@ export default function VentasPage() {
               }
             : sale;
         handlePrintSale(saleForTicket);
-        clearCart();
-        resetPayment();
-        setNotesInput('');
-        resetCarbopuntos();
+        resetSaleForm();
+        submitInFlightRef.current = false;
       },
       onError: (err) => {
-        // A duplicate sale_number (409) means this exact sale was already
-        // registered by a first, faster request — treat it as an avoided
-        // duplicate, not an error.
         const status = (err as { response?: { status?: number } })?.response?.status;
+        let recovery: Promise<void> | undefined;
         if (status === 409) {
-          // The sale is already registered (a prior, faster request won). Treat
-          // it as terminal — clear the cart and reset state (which also resets
-          // the stable sale number) so the terminal is not stuck in a 409 loop.
-          toast.info('Esta venta ya estaba registrada — se evitó un duplicado.');
-          clearCart();
-          resetPayment();
-          setNotesInput('');
-          resetCarbopuntos();
-          return;
+          recovery = recoverDuplicateSale(salePayload);
+        } else if (isNetworkFailure(err) && !redemptions) {
+          recovery = queueSaleAndPrint(queuedPayload);
+        } else {
+          toast.error(getErrorMessage(err, 'Error al registrar la venta'));
         }
-        toast.error(getErrorMessage(err, 'Error al registrar la venta'));
-      },
-      onSettled: () => {
-        submitInFlightRef.current = false;
+        // Hold the submit lock until the recovery finishes, so a second tap cannot
+        // queue or print the same sale twice.
+        void Promise.resolve(recovery).finally(() => {
+          submitInFlightRef.current = false;
+        });
       },
     });
   };
@@ -326,6 +399,17 @@ export default function VentasPage() {
                 {items.reduce((s, i) => s + i.quantity, 0)} articulos
               </p>
             </div>
+            {lastSale && (
+              <Button
+                variant="outline"
+                size="sm"
+                title={`Reimprimir #${lastSale.saleNumber ?? ''}`}
+                onClick={() => printOnce(lastSale)}
+              >
+                <Printer className="mr-2 h-4 w-4" />
+                Reimprimir ticket
+              </Button>
+            )}
           </CardHeader>
 
           <CardContent className="p-0">
