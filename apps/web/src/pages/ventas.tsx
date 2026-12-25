@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
-import { Loader2, ShoppingCart } from 'lucide-react';
+import { Loader2, Printer, ShoppingCart } from 'lucide-react';
 import { Textarea } from '@/components/ui/textarea';
 import { useCart } from '@/hooks/use-cart';
 import { useGetProducts, useGetCategories } from '@/hooks/use-products';
@@ -68,6 +68,7 @@ export default function VentasPage() {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewHtml, setPreviewHtml] = useState('');
   const [previewSale, setPreviewSale] = useState<Sale | null>(null);
+  const [lastSale, setLastSale] = useState<Sale | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<number | null>(null);
 
   // CarboPuntos state
@@ -130,7 +131,23 @@ export default function VentasPage() {
     setPendingRewards([]);
   };
 
+  // Never lets a print failure pass unnoticed: the cashier must know the customer
+  // has no ticket, and can print it again with "Reimprimir ticket".
+  const sendToPrinter = async (html: string) => {
+    try {
+      const result = await printTicket(html, getPrintSettings());
+      const reason = result.nativeError ?? (result.success ? undefined : result.error);
+      if (reason) {
+        toast.error(`La impresora no respondió (${reason}). Revísala y reimprime el ticket.`);
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Error desconocido';
+      toast.error(`Error al imprimir: ${message}`);
+    }
+  };
+
   const handlePrintSale = (sale: Sale) => {
+    setLastSale(sale);
     const settings = getPrintSettings();
     const html = buildTicketHtml(sale, settings);
 
@@ -139,30 +156,24 @@ export default function VentasPage() {
       setPreviewSale(sale);
       setPreviewOpen(true);
     } else {
-      void printTicket(html, settings).catch((err: unknown) => {
-        const message = err instanceof Error ? err.message : 'Error desconocido';
-        toast.error(`Error al imprimir: ${message}`);
-      });
+      void sendToPrinter(html);
     }
+  };
+
+  const printOnce = (sale: Sale) => {
+    // Re-entry guard: a double-tap on a print button must not print the same
+    // ticket twice.
+    if (printInFlightRef.current) return;
+    printInFlightRef.current = true;
+    void sendToPrinter(buildTicketHtml(sale, getPrintSettings())).finally(() => {
+      printInFlightRef.current = false;
+    });
   };
 
   const handleConfirmPrint = () => {
     if (!previewSale) return;
-    // Re-entry guard: a double-tap on "Imprimir" must not print the same ticket
-    // twice before the dialog finishes closing.
-    if (printInFlightRef.current) return;
-    printInFlightRef.current = true;
     setPreviewOpen(false);
-    const settings = getPrintSettings();
-    const html = buildTicketHtml(previewSale, settings);
-    void printTicket(html, settings)
-      .catch((err: unknown) => {
-        const message = err instanceof Error ? err.message : 'Error desconocido';
-        toast.error(`Error al imprimir: ${message}`);
-      })
-      .finally(() => {
-        printInFlightRef.current = false;
-      });
+    printOnce(previewSale);
   };
 
   // Aligns the local correlativo with the server's last sale before generating a
@@ -388,6 +399,17 @@ export default function VentasPage() {
                 {items.reduce((s, i) => s + i.quantity, 0)} articulos
               </p>
             </div>
+            {lastSale && (
+              <Button
+                variant="outline"
+                size="sm"
+                title={`Reimprimir #${lastSale.saleNumber ?? ''}`}
+                onClick={() => printOnce(lastSale)}
+              >
+                <Printer className="mr-2 h-4 w-4" />
+                Reimprimir ticket
+              </Button>
+            )}
           </CardHeader>
 
           <CardContent className="p-0">

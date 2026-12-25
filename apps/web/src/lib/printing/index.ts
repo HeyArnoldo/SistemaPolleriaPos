@@ -21,6 +21,7 @@ export const printTicket = async (html: string, settings: PrintSettings): Promis
     }
 
     console.warn('Electron print failed, falling back to web:', result.error);
+    return { ...printViaWeb(html), nativeError: result.error ?? 'print_failed' };
   }
 
   return printViaWeb(html);

@@ -116,6 +116,9 @@ inicio) lo rompen. Si el commit falla, reescribir el subject en minúsculas.
   imprime el ticket desde el carrito y `app-layout` reintenta la cola cada 30 s. Es
   seguro porque `/sales/sync` omite los números que ya existen. Los canjes no se
   encolan por un corte: necesitan que el hub confirme el débito de puntos.
+- **Para saber qué versión usa cada caja** mirá el User-Agent (`PolleriaPOS/x.y.z`) en el
+  access log del proxy. La app busca actualizaciones al abrir y cada hora, pero solo se
+  instalan al reiniciarla.
 
 ## 11. El seed de catálogo no reemplaza datos existentes
 
