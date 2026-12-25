@@ -24,6 +24,7 @@ import { getErrorMessage } from '@/lib/errors';
 import { syncTicketCounterFromSale } from '@/lib/ventas';
 import { getSales } from '@/services/sales.api';
 import { enqueueSale } from '@/lib/queue-manager';
+import { buildLocalSale, isNetworkFailure, isSameSale } from '@/lib/offline-sale';
 import { buildTicketHtml } from '@/lib/ticket';
 import { getPrintSettings } from '@/lib/print-settings';
 import { printTicket } from '@/lib/printing';
@@ -33,9 +34,20 @@ import type { Customer, Reward } from '@app/carbopuntos-contracts';
 
 /** Upper bound for the pre-sale correlativo sync; keeps the register responsive. */
 const TICKET_SYNC_TIMEOUT_MS = 4000;
+/** How many recent sales to inspect when the server says a number is taken. */
+const DUPLICATE_LOOKUP_LIMIT = 50;
 
 export default function VentasPage() {
-  const { items, addItem, removeItem, updateQuantity, clearCart, getSaleNumber, total } = useCart();
+  const {
+    items,
+    addItem,
+    removeItem,
+    updateQuantity,
+    clearCart,
+    getSaleNumber,
+    renewSaleNumber,
+    total,
+  } = useCart();
   const { data: products = [], isLoading: loadingProducts } = useGetProducts();
   const { data: categories = [] } = useGetCategories();
   const { data: paymentMethods = [] } = useGetPaymentMethods();
@@ -175,6 +187,67 @@ export default function VentasPage() {
     }
   };
 
+  const resetSaleForm = () => {
+    clearCart();
+    resetPayment();
+    setNotesInput('');
+    resetCarbopuntos();
+  };
+
+  // The server never confirmed this sale: keep it in the local queue and hand the
+  // customer a ticket anyway. Re-sending is safe because the sale number is the
+  // idempotency key.
+  const queueSaleAndPrint = async (payload: CreateSaleDTO) => {
+    try {
+      await enqueueSale(payload.saleNumber ?? '', payload);
+    } catch {
+      toast.error('No se pudo guardar la venta en este equipo. Intenta de nuevo.');
+      return;
+    }
+    toast.success('Venta guardada sin conexión — se enviará al reconectarse');
+    // A redemption still needs the hub to debit the points, so its ticket is not
+    // issued until the server confirms it.
+    if (!payload.redemptions?.length) {
+      handlePrintSale(
+        buildLocalSale({
+          payload,
+          items,
+          paymentMethods,
+          customerName: linkedCustomer?.fullName,
+          pointsToEarn,
+        }),
+      );
+    }
+    resetSaleForm();
+  };
+
+  // 409: the number already exists. Usually it is this same sale, stored by an
+  // earlier attempt whose response was lost, so its ticket was never printed.
+  const recoverDuplicateSale = async (payload: CreateSaleDTO) => {
+    let existing: Sale | undefined;
+    try {
+      const recent = await getSales(
+        { page: 1, limit: DUPLICATE_LOOKUP_LIMIT },
+        { timeoutMs: TICKET_SYNC_TIMEOUT_MS },
+      );
+      existing = recent.find((sale) => sale.saleNumber === payload.saleNumber);
+    } catch {
+      toast.error('No se pudo comprobar la venta. Intenta de nuevo.');
+      return;
+    }
+
+    if (existing && isSameSale(existing, payload)) {
+      toast.info('Esta venta ya estaba registrada — se imprime su ticket.');
+      handlePrintSale(existing);
+      resetSaleForm();
+      return;
+    }
+
+    // Another sale owns the number: keep the cart and let the retry use a new one.
+    renewSaleNumber();
+    toast.error('El número de venta ya estaba en uso. Registra la venta de nuevo.');
+  };
+
   const doRegisterSale = async () => {
     // Ignore re-entry while a submit is already in flight (rapid double-click).
     if (submitInFlightRef.current) return;
@@ -218,19 +291,15 @@ export default function VentasPage() {
       ...(linkedCustomer ? { customerDni: linkedCustomer.dni } : {}),
       ...(redemptions ? { redemptions } : {}),
     };
+    // Queued sales are dated when they were made, not when they reach the server.
+    const queuedPayload: CreateSaleDTO = { ...salePayload, createdAt: new Date().toISOString() };
 
     if (!isOnline) {
-      void enqueueSale(salePayload.saleNumber ?? '', salePayload)
-        .then(() => {
-          toast.success('Venta guardada sin conexión — se enviará al reconectarse');
-          clearCart();
-          resetPayment();
-          setNotesInput('');
-          resetCarbopuntos();
-        })
-        .finally(() => {
-          submitInFlightRef.current = false;
-        });
+      try {
+        await queueSaleAndPrint(queuedPayload);
+      } finally {
+        submitInFlightRef.current = false;
+      }
       return;
     }
 
@@ -254,31 +323,24 @@ export default function VentasPage() {
               }
             : sale;
         handlePrintSale(saleForTicket);
-        clearCart();
-        resetPayment();
-        setNotesInput('');
-        resetCarbopuntos();
+        resetSaleForm();
+        submitInFlightRef.current = false;
       },
       onError: (err) => {
-        // A duplicate sale_number (409) means this exact sale was already
-        // registered by a first, faster request — treat it as an avoided
-        // duplicate, not an error.
         const status = (err as { response?: { status?: number } })?.response?.status;
+        let recovery: Promise<void> | undefined;
         if (status === 409) {
-          // The sale is already registered (a prior, faster request won). Treat
-          // it as terminal — clear the cart and reset state (which also resets
-          // the stable sale number) so the terminal is not stuck in a 409 loop.
-          toast.info('Esta venta ya estaba registrada — se evitó un duplicado.');
-          clearCart();
-          resetPayment();
-          setNotesInput('');
-          resetCarbopuntos();
-          return;
+          recovery = recoverDuplicateSale(salePayload);
+        } else if (isNetworkFailure(err) && !redemptions) {
+          recovery = queueSaleAndPrint(queuedPayload);
+        } else {
+          toast.error(getErrorMessage(err, 'Error al registrar la venta'));
         }
-        toast.error(getErrorMessage(err, 'Error al registrar la venta'));
-      },
-      onSettled: () => {
-        submitInFlightRef.current = false;
+        // Hold the submit lock until the recovery finishes, so a second tap cannot
+        // queue or print the same sale twice.
+        void Promise.resolve(recovery).finally(() => {
+          submitInFlightRef.current = false;
+        });
       },
     });
   };

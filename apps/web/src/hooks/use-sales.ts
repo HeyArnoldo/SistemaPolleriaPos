@@ -14,6 +14,9 @@ export const useCreateSale = () => {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (payload: CreateSaleDTO) => salesApi.createSale(payload),
+    // Fail right away when the network drops (instead of pausing the mutation),
+    // so the sale can be queued and its ticket printed.
+    networkMode: 'always',
     onSuccess: () => invalidateFinancialQueries(qc),
   });
 };

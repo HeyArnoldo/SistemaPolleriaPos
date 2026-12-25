@@ -55,6 +55,11 @@ export function useCart() {
     return saleNumberKeeper.current.get();
   }, []);
 
+  /** Drops the current number (taken by another sale) while keeping the cart. */
+  const renewSaleNumber = useCallback(() => {
+    saleNumberKeeper.current?.reset();
+  }, []);
+
   const total = items.reduce((sum, item) => sum + item.product.price * item.quantity, 0);
   const itemCount = items.reduce((sum, item) => sum + item.quantity, 0);
 
@@ -65,6 +70,7 @@ export function useCart() {
     updateQuantity,
     clearCart,
     getSaleNumber,
+    renewSaleNumber,
     total,
     itemCount,
   };

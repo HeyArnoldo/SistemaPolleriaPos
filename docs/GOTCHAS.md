@@ -111,6 +111,11 @@ inicio) lo rompen. Si el commit falla, reescribir el subject en minúsculas.
 - La persistencia de TanStack Query guarda **solo el catálogo** (no auth/ventas/BI).
   Si agregás una query que debe estar offline, sumá su key a `CATALOG_KEYS` en
   `lib/query-persister.ts`.
+- **Sin respuesta del servidor también se imprime.** Si `POST /sales` no recibe
+  respuesta (timeout o corte), `ventas.tsx` encola la venta con el MISMO `saleNumber`,
+  imprime el ticket desde el carrito y `app-layout` reintenta la cola cada 30 s. Es
+  seguro porque `/sales/sync` omite los números que ya existen. Los canjes no se
+  encolan por un corte: necesitan que el hub confirme el débito de puntos.
 
 ## 11. El seed de catálogo no reemplaza datos existentes
 

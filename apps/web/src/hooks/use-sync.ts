@@ -11,8 +11,12 @@ import {
   markExpenseFailed,
   countPending,
 } from '@/lib/queue-manager';
+import { chunk } from '@/lib/offline-sale';
 import { useQueryClient } from '@tanstack/react-query';
 import { invalidateFinancialQueries } from './query-keys';
+
+/** Mirrors the max batch size of syncSalesSchema (@app/contracts). */
+const MAX_SALES_PER_SYNC = 50;
 
 export function useSync() {
   const qc = useQueryClient();
@@ -25,10 +29,10 @@ export function useSync() {
     setIsSyncing(true);
     try {
       const pendingSales = await getPendingSales();
-      if (pendingSales.length > 0) {
-        const result = await syncSales({ sales: pendingSales.map((s) => s.payload) });
+      for (const batch of chunk(pendingSales, MAX_SALES_PER_SYNC)) {
+        const result = await syncSales({ sales: batch.map((s) => s.payload) });
         const failures = result.failed ?? [];
-        for (const s of pendingSales) {
+        for (const s of batch) {
           const failed = failures.find((f) => f.saleNumber === s.saleNumber);
           if (failed) {
             await markSaleFailed(s.id!, failed.error);
