@@ -206,6 +206,26 @@ function sendUpdateStatus(state: string, extra: Record<string, unknown> = {}): v
   mainWindow?.webContents.send('update-status', { state, ...extra });
 }
 
+// Registers stay open for days, so checking only at launch leaves them outdated.
+const UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
+let updateCheckTimer: ReturnType<typeof setInterval> | null = null;
+
+function stopUpdateChecks(): void {
+  if (updateCheckTimer) clearInterval(updateCheckTimer);
+  updateCheckTimer = null;
+}
+
+function startUpdateChecks(): void {
+  if (!app.isPackaged) return;
+  const check = (): void => {
+    // Failures are already logged by the 'error' listener.
+    void autoUpdater.checkForUpdatesAndNotify().catch(() => undefined);
+  };
+  stopUpdateChecks();
+  updateCheckTimer = setInterval(check, UPDATE_CHECK_INTERVAL_MS);
+  check();
+}
+
 let autoUpdaterConfigured = false;
 function configureAutoUpdater(): void {
   if (autoUpdaterConfigured) return;
@@ -236,6 +256,7 @@ function configureAutoUpdater(): void {
   });
   autoUpdater.on('update-downloaded', (info) => {
     ulog('event', 'update-downloaded', info.version);
+    stopUpdateChecks(); // Already waiting for the restart; do not prompt again.
     // Tell the renderer so it can offer a "restart to update" action.
     mainWindow?.webContents.send('update-downloaded', { version: info.version });
     sendUpdateStatus('downloaded', { version: info.version });
@@ -268,7 +289,7 @@ app.whenReady().then(() => {
     createSetupWindow();
   } else {
     mainWindow = createMainWindow();
-    if (app.isPackaged) autoUpdater.checkForUpdatesAndNotify();
+    startUpdateChecks();
   }
 
   app.on('activate', () => {
@@ -292,7 +313,7 @@ ipcMain.handle('save-config', (_event, apiUrl: string) => {
   writeConfig({ apiUrl });
   BrowserWindow.getAllWindows().forEach((w) => w.close());
   mainWindow = createMainWindow();
-  if (app.isPackaged) autoUpdater.checkForUpdatesAndNotify();
+  startUpdateChecks();
 });
 
 // Re-open the setup window so the operator can change the branch API URL without
