@@ -1,13 +1,7 @@
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
+import { PaymentMethodPicker } from '@/components/dashboard/payment-method-picker';
 import { formatCurrency } from '@/lib/ventas';
 import type { PaymentMethod } from '@/types/models';
 import { CreditCard, Wallet } from 'lucide-react';
@@ -94,7 +88,6 @@ export function PaymentForm({
   const hasSingleCommission = singleCommissionPercentage > 0 && singleCommissionAmount > 0;
   const hasYapeCommission = yapeCommissionPercentage > 0 && mixedYapeCommissionAmount > 0;
 
-  const singleMethodRef = useRef<HTMLButtonElement | null>(null);
   const singleCashReceivedRef = useRef<HTMLInputElement | null>(null);
   const singleTransferTimeRef = useRef<HTMLInputElement | null>(null);
   const mixedYapeAmountRef = useRef<HTMLInputElement | null>(null);
@@ -126,15 +119,15 @@ export function PaymentForm({
   const focusNextField = (current: FocusField) => {
     const index = focusOrder.indexOf(current);
     const next = focusOrder[index + 1];
-    if (!next) return;
+    // The method picker is always first, so it is never the next field.
+    if (!next || next === 'singleMethod') return;
 
     if (next === 'submit') {
       onRequestSubmit();
       return;
     }
 
-    const refMap: Record<Exclude<FocusField, 'submit'>, HTMLElement | null> = {
-      singleMethod: singleMethodRef.current,
+    const refMap: Record<Exclude<FocusField, 'submit' | 'singleMethod'>, HTMLElement | null> = {
       singleCashReceived: singleCashReceivedRef.current,
       singleTransferTime: singleTransferTimeRef.current,
       mixedYapeAmount: mixedYapeAmountRef.current,
@@ -197,31 +190,19 @@ export function PaymentForm({
       {paymentMode === 'single' ? (
         <div className="space-y-3">
           <div className="space-y-1">
-            <Label>Metodo de pago</Label>
-            <Select
-              value={String(selectedSingleMethodId)}
-              onValueChange={(value) => onSingleMethodChange(Number(value))}
-            >
-              <SelectTrigger ref={singleMethodRef} onKeyDown={handleEnterToNext('singleMethod')}>
-                <SelectValue placeholder="Selecciona metodo" />
-              </SelectTrigger>
-              <SelectContent>
-                {paymentMethods
-                  .filter((method) => method.isActive)
-                  .map((method) => (
-                    <SelectItem key={method.id} value={String(method.id)}>
-                      {method.name}
-                    </SelectItem>
-                  ))}
-              </SelectContent>
-            </Select>
+            <Label id="sale-payment-method-label">Método de pago</Label>
+            <PaymentMethodPicker
+              labelledBy="sale-payment-method-label"
+              methods={paymentMethods.filter((method) => method.isActive)}
+              value={selectedSingleMethodId}
+              onChange={onSingleMethodChange}
+              onKeyDown={handleEnterToNext('singleMethod')}
+            />
           </div>
 
           {singleMethod?.imageUrl && (
             <div className="flex flex-col items-center gap-1 rounded-md border bg-white p-3">
-              <p className="text-xs text-muted-foreground">
-                El cliente escanea este QR para pagar
-              </p>
+              <p className="text-xs text-muted-foreground">El cliente escanea este QR para pagar</p>
               <img
                 src={singleMethod.imageUrl}
                 alt={`QR ${singleMethod.name}`}

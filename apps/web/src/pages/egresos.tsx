@@ -4,13 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
+import { PaymentMethodPicker } from '@/components/dashboard/payment-method-picker';
 import {
   Dialog,
   DialogContent,
@@ -164,35 +158,24 @@ export default function EgresosPage() {
                     onChange={(e) => setDescription(e.target.value)}
                   />
                 </div>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="space-y-1">
-                    <Label>Monto</Label>
-                    <Input
-                      inputMode="decimal"
-                      placeholder="0.00"
-                      value={amount}
-                      onChange={(e) => setAmount(e.target.value)}
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <Label>Metodo de pago</Label>
-                    <Select
-                      value={selectedPaymentMethodId}
-                      onValueChange={setPaymentMethodId}
-                      disabled={isLoadingPaymentMethods || isMethodsUnavailable}
-                    >
-                      <SelectTrigger>
-                        <SelectValue placeholder="Selecciona" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {paymentMethods.map((m) => (
-                          <SelectItem key={m.id} value={String(m.id)}>
-                            {m.name}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
+                <div className="space-y-1">
+                  <Label>Monto</Label>
+                  <Input
+                    inputMode="decimal"
+                    placeholder="0.00"
+                    value={amount}
+                    onChange={(e) => setAmount(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label id="expense-payment-method-label">Método de pago</Label>
+                  <PaymentMethodPicker
+                    labelledBy="expense-payment-method-label"
+                    methods={paymentMethods}
+                    value={selectedPaymentMethodId ? Number(selectedPaymentMethodId) : undefined}
+                    onChange={(id) => setPaymentMethodId(String(id))}
+                    disabled={isLoadingPaymentMethods}
+                  />
                 </div>
                 <div className="space-y-1">
                   <Label>Comprobante (opcional)</Label>
